@@ -1,0 +1,83 @@
+services:
+  haruna_web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: https://hris.haruna.coffee
+    container_name: haruna_web
+    restart: unless-stopped
+    depends_on:
+      haruna_db:
+        condition: service_healthy
+      haruna_redis:
+        condition: service_started
+      haruna_migrate:
+        condition: service_completed_successfully
+    ports:
+      - "17300:3001"
+    environment:
+      - NODE_ENV=production
+      - PORT=3001
+      - DATABASE_URL=postgresql://haruna:${DB_PASSWORD:-haruna_db_pass_ganti}@haruna_db:5432/haruna?schema=public
+      - REDIS_URL=redis://haruna_redis:6379
+      # WAJIB ganti dengan string acak panjang (mis. `openssl rand -base64 48`)
+      - AUTH_SECRET=${AUTH_SECRET:-ganti-dengan-secret-acak-panjang-min-32-karakter}
+      # Admin pertama (seed idempotent — tidak menimpa password jika sudah ada)
+      - SEED_ADMIN_EMAIL=${SEED_ADMIN_EMAIL:-admin@haruna.coffee}
+      - SEED_ADMIN_PASSWORD=${SEED_ADMIN_PASSWORD:-haruna123}
+      - SEED_ADMIN_NAME=${SEED_ADMIN_NAME:-Admin Haruna}
+      # Sinkron reservasi dengan chatbot WhatsApp (kosong = nonaktif).
+      # CHATBOT_API_KEY = HARUNA_WEB_API_KEY di chatbot; CHATBOT_WEBHOOK_SECRET = RESERVATION_WEBHOOK_SECRET di chatbot.
+      - CHATBOT_API_KEY=${CHATBOT_API_KEY:-}
+      - CHATBOT_WEBHOOK_URL=${CHATBOT_WEBHOOK_URL:-}
+      - CHATBOT_WEBHOOK_SECRET=${CHATBOT_WEBHOOK_SECRET:-}
+
+  # One-shot: jalankan migrasi + seed pakai image builder (node_modules lengkap), lalu exit.
+  haruna_migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+      args:
+        NEXT_PUBLIC_API_URL: https://hris.haruna.coffee
+    container_name: haruna_migrate
+    restart: "no"
+    depends_on:
+      haruna_db:
+        condition: service_healthy
+    environment:
+      - DATABASE_URL=postgresql://haruna:${DB_PASSWORD:-haruna_db_pass_ganti}@haruna_db:5432/haruna?schema=public
+      - SEED_ADMIN_EMAIL=${SEED_ADMIN_EMAIL:-admin@haruna.coffee}
+      - SEED_ADMIN_PASSWORD=${SEED_ADMIN_PASSWORD:-haruna123}
+      - SEED_ADMIN_NAME=${SEED_ADMIN_NAME:-Admin Haruna}
+    command: >
+      sh -c "node node_modules/prisma/build/index.js migrate deploy && node prisma/seed.mjs"
+
+  haruna_db:
+    image: postgres:16-alpine
+    container_name: haruna_db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=haruna
+      - POSTGRES_PASSWORD=${DB_PASSWORD:-haruna_db_pass_ganti}
+      - POSTGRES_DB=haruna
+    volumes:
+      - haruna_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U haruna -d haruna"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  haruna_redis:
+    image: redis:7-alpine
+    container_name: haruna_redis
+    restart: unless-stopped
+    command: redis-server --maxmemory 64mb --maxmemory-policy allkeys-lru
+    volumes:
+      - haruna_redisdata:/data
+
+volumes:
+  haruna_pgdata:
+  haruna_redisdata:

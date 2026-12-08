@@ -1,0 +1,121 @@
+// Skema data haruna-web — modul Reservasi + Dashboard umum.
+// DB: PostgreSQL. Hold slot & cache cabang: Redis (di luar Prisma).
+// Catatan: partial unique index untuk anti double-booking VIP ditambahkan
+// via SQL migration (lihat Fase 4), tidak bisa diekspresikan penuh di Prisma.
+
+generator client {
+  provider      = "prisma-client-js"
+  // native = mesin lokal (Mac); linux-musl-openssl-3.0.x = Alpine (node:20-alpine) di Docker
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ── Auth dashboard (Auth.js credentials) ─────────────────────────
+model AdminUser {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         String   @default("admin") // ruang untuk role lain ke depan
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  confirmedReservations Reservation[] @relation("ConfirmedBy")
+}
+
+// ── Pengaturan global (single row, id = 1) ───────────────────────
+model GlobalSetting {
+  id              Int      @id @default(1)
+  qrisImagePath   String?  // path file QRIS statis yang di-upload admin
+  adminWhatsapp   String?  // nomor WA admin (ternormalisasi 62xxxx) untuk konfirmasi
+  holdMinutes     Int      @default(15) // lama hold slot sebelum kedaluwarsa
+  minOrderEnabled Boolean  @default(true)
+  minOrderAmount  Int      @default(0) // default global min order (rupiah); 0 = tanpa minimum
+  updatedAt       DateTime @updatedAt
+}
+
+// ── Konfigurasi reservasi per cabang (kode_cabang dari HRIS) ──────
+model BranchConfig {
+  kodeCabang     String   @id // == cabang.kode_cabang di HRIS
+  isActive       Boolean  @default(false) // cabang menerima reservasi?
+  openTime       String   @default("10:00") // "HH:mm"
+  closeTime      String   @default("22:00")
+  slotMinutes       Int     @default(120) // durasi default/saran (menit)
+  regularEnabled    Boolean @default(false) // terima reservasi meja reguler (tanpa batas kuota)
+  regularQuota      Int     @default(0) // (lama, tak dipakai lagi)
+  regularPrice      Int     @default(0) // info biaya meja reguler (rupiah); 0 = gratis
+  regularMinMinutes Int     @default(0) // (lama, tak dipakai lagi)
+  minOrderAmount Int? // override min order utk cabang ini; null = pakai global
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  rooms Room[]
+}
+
+// ── Ruangan privat (VIP 1/2/3, dll) — 1 booking per slot ─────────
+model Room {
+  id         String   @id @default(cuid())
+  kodeCabang String
+  name       String // "VIP 1"
+  kind       String   @default("VIP") // label tipe ruangan
+  price      Int      @default(0) // harga sewa ruangan (rupiah)
+  capacity   Int      @default(0) // kapasitas maks orang (0 = tak dibatasi)
+  minMinutes Int      @default(0) // minimal durasi booking ruangan (0 = tanpa minimal)
+  isActive   Boolean  @default(true)
+  sortOrder  Int      @default(0)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  branch       BranchConfig  @relation(fields: [kodeCabang], references: [kodeCabang], onDelete: Cascade)
+  reservations Reservation[]
+
+  @@index([kodeCabang])
+}
+
+enum ReservationKind {
+  ROOM // ruangan VIP (roomId terisi)
+  REGULAR // meja reguler (berbasis kuota)
+}
+
+enum ReservationStatus {
+  HOLD // sementara terkunci, menunggu pembayaran/konfirmasi
+  CONFIRMED // dikonfirmasi admin (kunci permanen)
+  CANCELLED // dibatalkan admin
+  EXPIRED // hold kedaluwarsa, slot bebas lagi
+}
+
+model Reservation {
+  id               String            @id @default(cuid())
+  code             String            @unique // RSV-XXXXXX untuk referensi pelanggan
+  kodeCabang       String
+  kind             ReservationKind
+  roomId           String? // null untuk REGULAR
+  date             DateTime          @db.Date
+  startTime        String // "HH:mm" (jam mulai / kedatangan)
+  endTime          String? // "HH:mm"; null untuk meja reguler (open-ended, tanpa jam keluar)
+  numberOfPeople   Int
+  customerName     String
+  customerWhatsapp String // ternormalisasi 62xxxx
+  note             String?
+  amount           Int               @default(0) // nominal yang harus dibayar (rupiah)
+  status           ReservationStatus @default(HOLD)
+  holdExpiresAt    DateTime
+  confirmedAt      DateTime?
+  confirmedById    String?
+  cancelReason     String?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+
+  room        Room?      @relation(fields: [roomId], references: [id])
+  confirmedBy AdminUser? @relation("ConfirmedBy", fields: [confirmedById], references: [id])
+
+  // Untuk cek ketersediaan & sweep hold kedaluwarsa
+  @@index([kodeCabang, date, status])
+  @@index([status, holdExpiresAt])
+  @@index([roomId, date, startTime])
+}
